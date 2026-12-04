@@ -68,7 +68,13 @@ func GenerateKeyPair() *cobra.Command {
 
 CAVEATS:
   This command interactively prompts for a password. You can use
-  the COSIGN_PASSWORD environment variable to provide one.`,
+  the COSIGN_PASSWORD environment variable to provide one.
+
+  For GitLab, COSIGN_PASSWORD and COSIGN_PRIVATE_KEY are created as
+  protected variables, so only pipelines on protected branches and tags
+  receive them, and a non-empty password is masked. Masked values must meet
+  GitLab's masking requirements. Keys created for a group are inherited by
+  every project in that group and its subgroups.`,
 
 		PersistentPreRun: options.BindViper,
 		RunE: func(cmd *cobra.Command, args []string) error {

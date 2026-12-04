@@ -95,18 +95,24 @@ func (g *Gl) PutSecret(ctx context.Context, ref string, pf cosign.PassFunc) erro
 		refType = "project"
 	}
 
+	// The password and private key are protected so that only pipelines on
+	// protected branches and tags receive them. GitLab rejects masking an
+	// empty value, and cannot mask a multiline value such as the PEM key.
+	password := string(keys.Password())
+	maskPassword := password != ""
+
 	// Create COSIGN_PASSWORD variable
 	if isGrp {
 		_, passwordResp, err := client.GroupVariables.CreateVariable(ref, &gitlab.CreateGroupVariableOptions{
 			Key:              new("COSIGN_PASSWORD"),
-			Value:            new(string(keys.Password())),
+			Value:            new(password),
 			VariableType:     new(gitlab.EnvVariableType),
-			Protected:        new(false),
-			Masked:           new(false),
+			Protected:        new(true),
+			Masked:           new(maskPassword),
 			EnvironmentScope: new("*"),
 		})
 		if err != nil {
-			return fmt.Errorf("could not create \"COSIGN_PASSWORD\" variable: %w", err)
+			return fmt.Errorf("could not create \"COSIGN_PASSWORD\" variable (masked variables must meet GitLab's masking requirements, e.g. at least 8 characters on a single line): %w", err)
 		}
 		if passwordResp.StatusCode < 200 || passwordResp.StatusCode >= 300 {
 			bodyBytes, _ := io.ReadAll(passwordResp.Body)
@@ -115,14 +121,14 @@ func (g *Gl) PutSecret(ctx context.Context, ref string, pf cosign.PassFunc) erro
 	} else {
 		_, passwordResp, err := client.ProjectVariables.CreateVariable(ref, &gitlab.CreateProjectVariableOptions{
 			Key:              new("COSIGN_PASSWORD"),
-			Value:            new(string(keys.Password())),
+			Value:            new(password),
 			VariableType:     new(gitlab.EnvVariableType),
-			Protected:        new(false),
-			Masked:           new(false),
+			Protected:        new(true),
+			Masked:           new(maskPassword),
 			EnvironmentScope: new("*"),
 		})
 		if err != nil {
-			return fmt.Errorf("could not create \"COSIGN_PASSWORD\" variable: %w", err)
+			return fmt.Errorf("could not create \"COSIGN_PASSWORD\" variable (masked variables must meet GitLab's masking requirements, e.g. at least 8 characters on a single line): %w", err)
 		}
 		if passwordResp.StatusCode < 200 || passwordResp.StatusCode >= 300 {
 			bodyBytes, _ := io.ReadAll(passwordResp.Body)
@@ -138,7 +144,7 @@ func (g *Gl) PutSecret(ctx context.Context, ref string, pf cosign.PassFunc) erro
 			Key:          new("COSIGN_PRIVATE_KEY"),
 			Value:        new(string(keys.PrivateBytes)),
 			VariableType: new(gitlab.EnvVariableType),
-			Protected:    new(false),
+			Protected:    new(true),
 			Masked:       new(false),
 		})
 		if err != nil {
@@ -153,7 +159,7 @@ func (g *Gl) PutSecret(ctx context.Context, ref string, pf cosign.PassFunc) erro
 			Key:          new("COSIGN_PRIVATE_KEY"),
 			Value:        new(string(keys.PrivateBytes)),
 			VariableType: new(gitlab.EnvVariableType),
-			Protected:    new(false),
+			Protected:    new(true),
 			Masked:       new(false),
 		})
 		if err != nil {
