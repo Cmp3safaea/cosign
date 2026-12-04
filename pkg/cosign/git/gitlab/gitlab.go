@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 
 	"github.com/sigstore/cosign/v4/internal/ui"
 	"github.com/sigstore/cosign/v4/pkg/cosign"
@@ -54,6 +55,55 @@ func isGroup(client *gitlab.Client, ref string) (bool, error) {
 
 	// Neither project nor group found
 	return false, fmt.Errorf("reference %q is neither a valid project nor group", ref)
+}
+
+// maskableValue matches values GitLab accepts for masked variables on every
+// supported version: at least 8 characters from the Base64 alphabet plus @:.~-.
+var maskableValue = regexp.MustCompile(`\A[a-zA-Z0-9_+=/@:.~-]{8,}\z`)
+
+type variable struct {
+	key              string
+	value            string
+	protected        bool
+	masked           bool
+	environmentScope string
+}
+
+func createVariable(client *gitlab.Client, isGrp bool, ref string, v variable) error {
+	var envScope *string
+	if v.environmentScope != "" {
+		envScope = new(v.environmentScope)
+	}
+
+	var resp *gitlab.Response
+	var err error
+	if isGrp {
+		_, resp, err = client.GroupVariables.CreateVariable(ref, &gitlab.CreateGroupVariableOptions{
+			Key:              new(v.key),
+			Value:            new(v.value),
+			VariableType:     new(gitlab.EnvVariableType),
+			Protected:        new(v.protected),
+			Masked:           new(v.masked),
+			EnvironmentScope: envScope,
+		})
+	} else {
+		_, resp, err = client.ProjectVariables.CreateVariable(ref, &gitlab.CreateProjectVariableOptions{
+			Key:              new(v.key),
+			Value:            new(v.value),
+			VariableType:     new(gitlab.EnvVariableType),
+			Protected:        new(v.protected),
+			Masked:           new(v.masked),
+			EnvironmentScope: envScope,
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("could not create %q variable: %w", v.key, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("%s", bodyBytes)
+	}
+	return nil
 }
 
 func (g *Gl) PutSecret(ctx context.Context, ref string, pf cosign.PassFunc) error {
@@ -95,109 +145,42 @@ func (g *Gl) PutSecret(ctx context.Context, ref string, pf cosign.PassFunc) erro
 		refType = "project"
 	}
 
-	// Create COSIGN_PASSWORD variable
-	if isGrp {
-		_, passwordResp, err := client.GroupVariables.CreateVariable(ref, &gitlab.CreateGroupVariableOptions{
-			Key:              new("COSIGN_PASSWORD"),
-			Value:            new(string(keys.Password())),
-			VariableType:     new(gitlab.EnvVariableType),
-			Protected:        new(false),
-			Masked:           new(false),
-			EnvironmentScope: new("*"),
-		})
-		if err != nil {
-			return fmt.Errorf("could not create \"COSIGN_PASSWORD\" variable: %w", err)
-		}
-		if passwordResp.StatusCode < 200 || passwordResp.StatusCode >= 300 {
-			bodyBytes, _ := io.ReadAll(passwordResp.Body)
-			return fmt.Errorf("%s", bodyBytes)
-		}
-	} else {
-		_, passwordResp, err := client.ProjectVariables.CreateVariable(ref, &gitlab.CreateProjectVariableOptions{
-			Key:              new("COSIGN_PASSWORD"),
-			Value:            new(string(keys.Password())),
-			VariableType:     new(gitlab.EnvVariableType),
-			Protected:        new(false),
-			Masked:           new(false),
-			EnvironmentScope: new("*"),
-		})
-		if err != nil {
-			return fmt.Errorf("could not create \"COSIGN_PASSWORD\" variable: %w", err)
-		}
-		if passwordResp.StatusCode < 200 || passwordResp.StatusCode >= 300 {
-			bodyBytes, _ := io.ReadAll(passwordResp.Body)
-			return fmt.Errorf("%s", bodyBytes)
-		}
+	password := string(keys.Password())
+	maskPassword := maskableValue.MatchString(password)
+	if !maskPassword {
+		ui.Warnf(ctx, "The password does not meet GitLab's requirements for masked variables, so \"COSIGN_PASSWORD\" will not be masked in job logs.")
+	}
+
+	if err := createVariable(client, isGrp, ref, variable{
+		key:              "COSIGN_PASSWORD",
+		value:            password,
+		protected:        true,
+		masked:           maskPassword,
+		environmentScope: "*",
+	}); err != nil {
+		return err
 	}
 
 	ui.Infof(ctx, "Password written to \"COSIGN_PASSWORD\" %s variable", refType)
 
-	// Create COSIGN_PRIVATE_KEY variable
-	if isGrp {
-		_, privateKeyResp, err := client.GroupVariables.CreateVariable(ref, &gitlab.CreateGroupVariableOptions{
-			Key:          new("COSIGN_PRIVATE_KEY"),
-			Value:        new(string(keys.PrivateBytes)),
-			VariableType: new(gitlab.EnvVariableType),
-			Protected:    new(false),
-			Masked:       new(false),
-		})
-		if err != nil {
-			return fmt.Errorf("could not create \"COSIGN_PRIVATE_KEY\" variable: %w", err)
-		}
-		if privateKeyResp.StatusCode < 200 || privateKeyResp.StatusCode >= 300 {
-			bodyBytes, _ := io.ReadAll(privateKeyResp.Body)
-			return fmt.Errorf("%s", bodyBytes)
-		}
-	} else {
-		_, privateKeyResp, err := client.ProjectVariables.CreateVariable(ref, &gitlab.CreateProjectVariableOptions{
-			Key:          new("COSIGN_PRIVATE_KEY"),
-			Value:        new(string(keys.PrivateBytes)),
-			VariableType: new(gitlab.EnvVariableType),
-			Protected:    new(false),
-			Masked:       new(false),
-		})
-		if err != nil {
-			return fmt.Errorf("could not create \"COSIGN_PRIVATE_KEY\" variable: %w", err)
-		}
-		if privateKeyResp.StatusCode < 200 || privateKeyResp.StatusCode >= 300 {
-			bodyBytes, _ := io.ReadAll(privateKeyResp.Body)
-			return fmt.Errorf("%s", bodyBytes)
-		}
+	// GitLab rejects masked values that contain newlines, so the PEM private
+	// key relies on protection alone.
+	if err := createVariable(client, isGrp, ref, variable{
+		key:       "COSIGN_PRIVATE_KEY",
+		value:     string(keys.PrivateBytes),
+		protected: true,
+	}); err != nil {
+		return err
 	}
 
 	ui.Infof(ctx, "Private key written to \"COSIGN_PRIVATE_KEY\" %s variable", refType)
+	ui.Infof(ctx, "\"COSIGN_PASSWORD\" and \"COSIGN_PRIVATE_KEY\" are protected variables: only pipelines on protected branches and tags receive them")
 
-	// Create COSIGN_PUBLIC_KEY variable
-	if isGrp {
-		_, publicKeyResp, err := client.GroupVariables.CreateVariable(ref, &gitlab.CreateGroupVariableOptions{
-			Key:          new("COSIGN_PUBLIC_KEY"),
-			Value:        new(string(keys.PublicBytes)),
-			VariableType: new(gitlab.EnvVariableType),
-			Protected:    new(false),
-			Masked:       new(false),
-		})
-		if err != nil {
-			return fmt.Errorf("could not create \"COSIGN_PUBLIC_KEY\" variable: %w", err)
-		}
-		if publicKeyResp.StatusCode < 200 || publicKeyResp.StatusCode >= 300 {
-			bodyBytes, _ := io.ReadAll(publicKeyResp.Body)
-			return fmt.Errorf("%s", bodyBytes)
-		}
-	} else {
-		_, publicKeyResp, err := client.ProjectVariables.CreateVariable(ref, &gitlab.CreateProjectVariableOptions{
-			Key:          new("COSIGN_PUBLIC_KEY"),
-			Value:        new(string(keys.PublicBytes)),
-			VariableType: new(gitlab.EnvVariableType),
-			Protected:    new(false),
-			Masked:       new(false),
-		})
-		if err != nil {
-			return fmt.Errorf("could not create \"COSIGN_PUBLIC_KEY\" variable: %w", err)
-		}
-		if publicKeyResp.StatusCode < 200 || publicKeyResp.StatusCode >= 300 {
-			bodyBytes, _ := io.ReadAll(publicKeyResp.Body)
-			return fmt.Errorf("%s", bodyBytes)
-		}
+	if err := createVariable(client, isGrp, ref, variable{
+		key:   "COSIGN_PUBLIC_KEY",
+		value: string(keys.PublicBytes),
+	}); err != nil {
+		return err
 	}
 
 	ui.Infof(ctx, "Public key written to \"COSIGN_PUBLIC_KEY\" %s variable", refType)
