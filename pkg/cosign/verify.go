@@ -39,7 +39,6 @@ import (
 	"github.com/go-openapi/runtime"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	ggcrlayout "github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/nozzle/throttler"
 	"github.com/sigstore/cosign/v4/internal/pkg/cosign"
@@ -878,7 +877,7 @@ func GetLocalBundles(path string, bundleOpts ...sgbundle.Option) ([]*sgbundle.Bu
 
 	if hash != nil && len(descriptors) > 0 {
 		targetBlobPath := filepath.Clean(filepath.Join(path, "blobs", hash.Algorithm, hash.Hex))
-		targetBytes, err := os.ReadFile(targetBlobPath)
+		targetBytes, err := readLocalLayoutFile(targetBlobPath)
 		if err != nil {
 			return nil, nil, fmt.Errorf("reading target manifest blob %s: %w", hash.Hex, err)
 		}
@@ -893,7 +892,7 @@ func GetLocalBundles(path string, bundleOpts ...sgbundle.Option) ([]*sgbundle.Bu
 
 	bundles := make([]*sgbundle.Bundle, 0, len(descriptors))
 	for _, descriptor := range descriptors {
-		bundleBytes, err := os.ReadFile(filepath.Join(path, descriptor.blobPath))
+		bundleBytes, err := readLocalLayoutFile(filepath.Join(path, descriptor.blobPath))
 		if err != nil {
 			ui.Warnf(context.Background(), "Failed to read bundle blob %s: %v", descriptor.digest.Hex, err)
 			continue
@@ -950,17 +949,12 @@ func getLocalBundleDescriptors(path string) ([]bundleDescriptor, *v1.Hash, error
 }
 
 func getLocalBundleDescriptorsWithFilter(path string, isAttestation bool) ([]bundleDescriptor, *v1.Hash, error) {
-	p, err := ggcrlayout.FromPath(path)
+	rawIndex, err := readLocalLayoutFile(filepath.Join(path, "index.json"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("loading OCI layout from %s: %w", path, err)
 	}
 
-	ii, err := p.ImageIndex()
-	if err != nil {
-		return nil, nil, fmt.Errorf("getting image index: %w", err)
-	}
-
-	manifest, err := ii.IndexManifest()
+	manifest, err := v1.ParseIndexManifest(bytes.NewReader(rawIndex))
 	if err != nil {
 		return nil, nil, fmt.Errorf("getting index manifest: %w", err)
 	}
@@ -993,7 +987,8 @@ func getLocalBundleDescriptorsWithFilter(path string, isAttestation bool) ([]bun
 			continue
 		}
 		blobPath := filepath.Join(blobsDir, entry.Name())
-		data, err := os.ReadFile(blobPath)
+		// Oversized and non-regular entries cannot be referrer manifests.
+		data, err := readLocalLayoutFile(blobPath)
 		if err != nil {
 			continue
 		}
